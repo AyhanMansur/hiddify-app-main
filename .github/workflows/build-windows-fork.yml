@@ -1,85 +1,58 @@
-# Standalone Windows build for a fork (no code signing, no Sentry).
-#
-# Hiddify's own `build-windows.yml` is a `workflow_call` target that depends on signing and
-# Sentry secrets a fork does not have. This file is self-contained: it installs Flutter and the
-# build tools through the repo's `setup-flutter` action, builds the unsigned Release tree, packs
-# Setup.exe (Inno) and the portable zip, and uploads them as artifacts. Run it on push or by hand.
-#
-# Output: the job's "Artifacts" tab (or `gh run download <id>`) contains
-#   out/Hiddify-Windows-Setup-x64.exe  and  out/Hiddify-Windows-Portable-x64.zip
 name: Build Windows (fork)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'lib/**'
-      - 'windows/**'
-      - 'Makefile'
-      - 'pubspec.yaml'
-      - '.github/actions/setup-flutter/**'
-      - '.github/workflows/build-windows-fork.yml'
 
 jobs:
   build:
-    name: windows-x64
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
       contents: read
 
     steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
+      - uses: actions/checkout@v4
 
-      - uses: ./.github/actions/setup-flutter
+      # Flutter (همان نسخه‌ای که repo در setup-flutter استفاده می‌کنه)
+      - uses: subosito/flutter-action@v2
         with:
-          platform: windows
-          install-deps: true
-          generated-code: false
+          flutter-version: "3.50.2"
+          channel: stable
+          cache: true
 
-      # Inno Setup compiles Setup.exe; the runner image does not ship it.
-      - name: Install Inno Setup
-        run: choco install innosetup -y
+      # build tools
+      - run: make windows-install-deps
         shell: pwsh
 
-      # unsigned tree + Inno hook are skipped when no sign backend is configured, so this stays
-      # exactly what `make windows-exe-release` does, minus signing.
+      # core libs (libcore.dll, HiddifyCoreEngine.exe, ...) مستقیم از GitHub — بدون submodule
+      - name: Download hiddify-core (windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force hiddify-core/bin | Out-Null
+          $url = "https://github.com/hiddify/hiddify-core/releases/download/draft/hiddify-lib-windows-amd64.tar.gz"
+          curl -fL --retry 5 $url -o core.tar.gz
+          tar -xzf core.tar.gz -C hiddify-core/bin
+          Get-ChildItem hiddify-core/bin
+
+      # packages + generated code
+      - run: flutter pub get
+        shell: pwsh
+      - run: dart run build_runner build
+        shell: pwsh
+
+      # build
       - name: Build the Release tree
         run: make windows-validate
         shell: pwsh
 
-      - name: Package Setup.exe
-        run: make windows-exe-release
-        shell: pwsh
-
+      # portable zip
       - name: Package the portable zip
         run: make windows-zip-release
         shell: pwsh
 
-      - name: Collect the packages
-        run: |
-          New-Item -ItemType Directory -Path out -Force | Out-Null
-          foreach ($ext in @('exe', 'zip')) {
-            $files = Get-ChildItem -Path dist -Recurse -File | Where-Object { $_.Extension -ieq ".$ext" }
-            foreach ($file in $files) {
-              $name = switch ($ext) {
-                'exe' { 'Hiddify-Windows-Setup-x64.exe' }
-                'zip' { 'Hiddify-Windows-Portable-x64.zip' }
-              }
-              Write-Host "Moving $($file.FullName) -> out\$name"
-              Move-Item -LiteralPath $file.FullName -Destination (Join-Path out $name) -Force
-            }
-          }
-          Get-ChildItem -Path out
-        shell: pwsh
-
-      - name: Upload the packages
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: out
+          path: dist
           retention-days: 30
-          compression-level: 0
